@@ -1,0 +1,238 @@
+name: Release Kernel Packages
+
+on:
+  schedule:
+    - cron: '0 6 * * *'   # Daily at 06:00 UTC — checks for a new upstream kernel
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force rebuild even if release already exists for this kernel version'
+        type: boolean
+        default: false
+      version:
+        description: 'Kernel version to build (leave blank for latest stable)'
+        type: string
+        default: ''
+
+permissions:
+  contents: write   # create/delete releases and tags
+
+jobs:
+  # ── 1. Resolve kernel version ──────────────────────────────────────────────
+  check-version:
+    name: Check kernel version
+    runs-on: ubuntu-latest
+    outputs:
+      version:      ${{ steps.resolve.outputs.version }}
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      tag:          ${{ steps.resolve.outputs.tag }}
+      pkg_name:     ${{ steps.resolve.outputs.pkg_name }}
+
+    steps:
+      - name: Resolve latest stable kernel version
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE:    ${{ github.event.inputs.force || 'false' }}
+          PIN:      ${{ github.event.inputs.version || '' }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "${PIN}" ]; then
+            VERSION="${PIN}"
+          else
+            VERSION=$(curl -fsSL https://www.kernel.org/releases.json \
+              | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)
+          stable = [r for r in data['releases'] if r['moniker'] == 'stable']
+          print(stable[0]['version'])
+          ")
+          fi
+
+          ORG="${{ github.repository_owner }}"
+          TAG="${VERSION}"
+          PKG_NAME="${ORG}-${VERSION}"
+
+          echo "version=${VERSION}"   >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}"           >> "$GITHUB_OUTPUT"
+          echo "pkg_name=${PKG_NAME}" >> "$GITHUB_OUTPUT"
+
+          # Check if release already exists
+          EXISTS=$(gh release view "${TAG}" \
+            --repo "${{ github.repository }}" \
+            --json tagName -q '.tagName' 2>/dev/null || echo "")
+
+          if [ -n "${EXISTS}" ] && [ "${FORCE}" != "true" ]; then
+            echo "Release ${TAG} already exists and force=false — skipping build"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ── 2–5. Build jobs ────────────────────────────────────────────────────────
+  build:
+    name: Build ${{ matrix.pkg }} ${{ matrix.arch }}
+    needs: check-version
+    if: needs.check-version.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pkg:   deb
+            arch:  x86_64
+            cross: ''
+          - pkg:   deb
+            arch:  arm64
+            cross: 'aarch64-linux-gnu-'
+          - pkg:   rpm
+            arch:  x86_64
+            cross: ''
+          - pkg:   rpm
+            arch:  arm64
+            cross: 'aarch64-linux-gnu-'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ matrix.pkg }}-${{ matrix.arch }}-${{ needs.check-version.outputs.version }}
+          restore-keys: |
+            ccache-${{ matrix.pkg }}-${{ matrix.arch }}-
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc flex bison libssl-dev libelf-dev \
+            libncurses-dev dwarves pahole python3 perl rsync \
+            ccache curl gnupg2 xz-utils cpio zstd \
+            rpm dpkg
+
+          # Cross-compiler for arm64 builds
+          if [ -n "${{ matrix.cross }}" ]; then
+            sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+          fi
+
+      - name: Build kernel and create package
+        env:
+          VERSION:        ${{ needs.check-version.outputs.version }}
+          LOCALVERSION:   '-${{ github.repository_owner }}'
+          NO_COLOR:       '1'
+          BUILD_ONLY:     '1'
+          CREATE_PACKAGE: '1'
+          USE_CCACHE:     '1'
+          CCACHE_DIR:     ${{ github.workspace }}/.ccache
+          TARGET_ARCH:    ${{ matrix.arch == 'arm64' ? 'arm64' : '' }}
+          CROSS_COMPILE:  ${{ matrix.cross }}
+          FORCE_INSTALL:  ${{ matrix.arch == 'arm64' ? '1' : '' }}
+        run: |
+          sudo env \
+            VERSION="$VERSION" \
+            LOCALVERSION="$LOCALVERSION" \
+            NO_COLOR="$NO_COLOR" \
+            BUILD_ONLY="$BUILD_ONLY" \
+            CREATE_PACKAGE="$CREATE_PACKAGE" \
+            USE_CCACHE="$USE_CCACHE" \
+            CCACHE_DIR="$CCACHE_DIR" \
+            TARGET_ARCH="$TARGET_ARCH" \
+            CROSS_COMPILE="$CROSS_COMPILE" \
+            FORCE_INSTALL="$FORCE_INSTALL" \
+            bash ./install.sh
+
+      - name: Rename package asset
+        env:
+          VERSION: ${{ needs.check-version.outputs.version }}
+        run: |
+          ORG="${{ github.repository_owner }}"
+          EXT="${{ matrix.pkg }}"
+          ARCH="${{ matrix.arch }}"
+
+          if [ "$EXT" = "deb" ]; then
+            SRC=$(find /tmp /root -maxdepth 4 -name "*.deb" 2>/dev/null | head -1)
+          else
+            SRC=$(find /root/rpmbuild/RPMS -name "*.rpm" 2>/dev/null | head -1)
+          fi
+
+          if [ -z "$SRC" ]; then
+            echo "ERROR: No package found for ${EXT}/${ARCH}" >&2
+            exit 1
+          fi
+
+          DEST="${{ github.workspace }}/${ORG}-${VERSION}-${ARCH}.${EXT}"
+          cp "$SRC" "$DEST"
+          echo "ASSET=$DEST" >> "$GITHUB_ENV"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.pkg }}-${{ matrix.arch }}
+          path: ${{ env.ASSET }}
+          retention-days: 1
+
+  # ── 6. Create/update GitHub Release ───────────────────────────────────────
+  release:
+    name: Publish GitHub Release
+    needs: [check-version, build]
+    if: needs.check-version.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/
+          merge-multiple: true
+
+      - name: Delete existing release and tag (if any)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG:      ${{ needs.check-version.outputs.tag }}
+        run: |
+          gh release delete "${TAG}" \
+            --repo "${{ github.repository }}" \
+            --yes 2>/dev/null || true
+
+          gh api -X DELETE \
+            "/repos/${{ github.repository }}/git/refs/tags/${TAG}" \
+            2>/dev/null || true
+
+      - name: Write release notes
+        env:
+          VERSION: ${{ needs.check-version.outputs.version }}
+          ORG:     ${{ github.repository_owner }}
+          REPO:    ${{ github.repository }}
+        run: |
+          cat > notes.md << NOTES
+          ## Linux kernel ${VERSION}
+
+          Pre-built packages produced by [kernel-build](https://github.com/${REPO}).
+
+          | Asset | Architecture |
+          |---|---|
+          | \`${ORG}-${VERSION}-x86_64.deb\` | x86_64 — Debian / Ubuntu |
+          | \`${ORG}-${VERSION}-arm64.deb\`   | arm64  — Debian / Ubuntu |
+          | \`${ORG}-${VERSION}-x86_64.rpm\` | x86_64 — Fedora / RHEL / openSUSE |
+          | \`${ORG}-${VERSION}-arm64.rpm\`   | arm64  — Fedora / RHEL / openSUSE |
+
+          Built from kernel.org source with the kernel-build comprehensive config.
+          See [CHANGELOG.md](https://github.com/${REPO}/blob/main/CHANGELOG.md) for script changes.
+          NOTES
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG:      ${{ needs.check-version.outputs.tag }}
+          VERSION:  ${{ needs.check-version.outputs.version }}
+        run: |
+          gh release create "${TAG}" dist/* \
+            --repo "${{ github.repository }}" \
+            --title "Kernel ${VERSION}" \
+            --notes-file notes.md \
+            --latest

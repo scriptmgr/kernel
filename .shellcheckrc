@@ -1,0 +1,12 @@
+# shellcheck configuration for install.sh
+shell=bash
+
+# External/dynamic sources are not followed
+disable=SC1090
+disable=SC1091
+
+# Variables used in subshells or exported for hooks may appear unused
+disable=SC2034
+
+# declare+assign on one line — errors caught at runtime for our use cases
+disable=SC2155

@@ -1,0 +1,66 @@
+# ── Kernel source & build artefacts ──────────────────────────────────────────
+/usr/src/linux-*/
+/usr/src/linux-git/
+*.tar.xz
+*.tar.gz
+*.tar.bz2
+*.sign
+*.asc
+
+# ── Built package outputs (created locally or by CI) ─────────────────────────
+*.deb
+*.rpm
+*.pkg.tar.zst
+*.pkg.tar.xz
+*.apk
+*.xbps
+
+# ── CI release download directory ────────────────────────────────────────────
+dist/
+
+# ── Script runtime artefacts (outside repo, listed for clarity) ───────────────
+/var/lock/kernel-build.lock
+/var/tmp/kernel-build-state-*
+/tmp/kbuild-*/
+
+# ── Generated packaging (runtime copies written to $WORK_DIR, not here) ───────
+# Templates in packaging/ ARE committed; populated runtime copies are not.
+packaging/debian/DEBIAN/control
+packaging/debian/DEBIAN/postinst
+packaging/debian/DEBIAN/prerm
+packaging/debian/DEBIAN/postrm
+packaging/rpm/BUILDROOT/
+packaging/rpm/RPMS/
+packaging/rpm/SRPMS/
+packaging/rpm/BUILD/
+packaging/arch/src/
+packaging/arch/pkg/
+packaging/arch/*.install
+packaging/alpine/pkg/
+packaging/alpine/src/
+packaging/void/shlibs
+packaging/gentoo/*.ebuild.bak
+packaging/uboot/*.itb
+
+# ── Patches auto-downloaded at runtime ───────────────────────────────────────
+.patch-cache/
+
+# ── ccache ────────────────────────────────────────────────────────────────────
+.ccache/
+
+# ── Editor / IDE ──────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ── Secrets — never commit ────────────────────────────────────────────────────
+*.key
+*.pem
+*.p12
+*.pfx
+MOK.key
+MOK.crt

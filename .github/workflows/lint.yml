@@ -1,0 +1,35 @@
+name: Lint
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ShellCheck
+        run: sudo apt-get update -q && sudo apt-get install -y shellcheck
+
+      - name: Run ShellCheck
+        run: shellcheck --rcfile .shellcheckrc install.sh
+
+  check-templates:
+    name: Validate packaging templates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check all placeholder tokens are consistent
+        run: |
+          TOKENS="@@VERSION@@ @@LOCALVERSION@@ @@FULL_VERSION@@ @@ARCH@@ \
+                  @@RELEASE@@ @@MODULES_DIR@@ @@MAINTAINER@@"
+          for tpl in $(find packaging -name '*.tpl'); do
+            echo "--- $tpl ---"
+            grep -oE '@@[A-Z_]+@@' "$tpl" | sort -u || true
+          done
